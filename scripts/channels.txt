@@ -1,0 +1,17 @@
+# Channels / accounts to crawl, one per line. Videos are processed oldest -> newest.
+# Format:   <url>  [| label]  [| newest-first]
+#   - label        : friendly name shown in logs/stats (optional)
+#   - newest-first : keep yt-dlp's native order instead of flipping to oldest-first
+#                    (use only if a site already lists oldest videos first)
+# Lines starting with # are ignored.
+#
+# Examples (replace with real channel/account URLs):
+# https://space.bilibili.com/123456789/video                 | Some Bilibili Reviewer
+# https://www.douyin.com/user/MS4wLjABAAAAxxxxxxxxxxxxxxxx    | Some Douyin Account
+# https://www.youtube.com/@SomeMovieChannel/videos           | YouTube Reference
+
+# Bilibili: tạm tắt cho tới khi có cookie ĐĂNG NHẬP (hiện bị chặn 412).
+# https://space.bilibili.com/3691005859596449/video           | 小白动画 (Van Dao Cac)
+
+# Nguồn chính (YouTube, tải ổn định, toàn video tiếng Trung):
+https://www.youtube.com/@520SG/videos                         | 520SG (donghua TQ)

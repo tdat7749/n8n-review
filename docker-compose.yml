@@ -1,0 +1,68 @@
+services:
+  n8n:
+    build: .
+    image: n8n-video-pipeline:latest
+    container_name: n8n-video-pipeline
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      # --- n8n core ---
+      - N8N_HOST=${N8N_HOST:-localhost}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678/}
+      - GENERIC_TIMEZONE=${TZ:-Asia/Ho_Chi_Minh}
+      - TZ=${TZ:-Asia/Ho_Chi_Minh}
+      # Local single-machine use; set to true behind HTTPS/reverse proxy.
+      - N8N_SECURE_COOKIE=false
+      # Allow Code nodes to require built-in modules if you extend them.
+      - NODE_FUNCTION_ALLOW_BUILTIN=*
+      - NODE_FUNCTION_ALLOW_EXTERNAL=*
+      # Bump payload limit so large base64 video bodies don't get rejected.
+      - N8N_PAYLOAD_SIZE_MAX=256
+      # --- Pipeline config (read by Execute Command env / HTTP nodes) ---
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - WHISPER_MODEL=${WHISPER_MODEL:-medium}
+      - WHISPER_THREADS=${WHISPER_THREADS:-8}
+      - TTS_CONCURRENCY=${TTS_CONCURRENCY:-8}
+      - TTS_VOICE=${TTS_VOICE:-vi-VN-HoaiMyNeural}
+      - ORIG_AUDIO_VOLUME=${ORIG_AUDIO_VOLUME:-0.06}
+      - SUB_COVER_BOX=${SUB_COVER_BOX:-1}
+      - SUB_COVER_HEIGHT=${SUB_COVER_HEIGHT:-0.24}
+      - SUB_FONT=${SUB_FONT:-Be Vietnam Pro}
+      - SUB_UPPERCASE=${SUB_UPPERCASE:-1}
+      # Crawl / resume state
+      - STATE_DB=/data/work/state.db
+      - CHANNELS_FILE=/data/scripts/channels.txt
+      - VIDEOS_FILE=/data/scripts/videos.txt
+      - COOKIE_DIR=/data/cookies
+      - PUBLISH=${PUBLISH:-0}
+      - CRAWL_REVERSE=${CRAWL_REVERSE:-1}
+      # Download quality: best (production, largest frame) | 1080 | 720 | low (test)
+      - QUALITY=${QUALITY:-best}
+      # Use cookies/youtube.txt for YouTube (1) to bypass 429/"confirm you're not
+      # a bot" on heavy use. Default 0 (anonymous) since cookies can sometimes
+      # limit formats; turn on with a fresh logged-in export if you get blocked.
+      - YOUTUBE_USE_COOKIES=${YOUTUBE_USE_COOKIES:-0}
+      # Long-video splitting
+      - SPLIT_TARGET_SECONDS=${SPLIT_TARGET_SECONDS:-630}
+      - SPLIT_MAX_SECONDS=${SPLIT_MAX_SECONDS:-660}
+      # Publishing via Zernio (TikTok + YouTube)
+      - ZERNIO_API_KEY=${ZERNIO_API_KEY}
+      - ZERNIO_YT_ACCOUNT_ID=${ZERNIO_YT_ACCOUNT_ID}
+      - ZERNIO_TT_ACCOUNT_ID=${ZERNIO_TT_ACCOUNT_ID}
+      - ZERNIO_TIKTOK_PRIVACY=${ZERNIO_TIKTOK_PRIVACY:-PUBLIC_TO_EVERYONE}
+    volumes:
+      - n8n_data:/home/node/.n8n      # n8n DB, credentials, workflows
+      - work_data:/data/work          # per-job scratch space
+      - model_data:/data/models       # whisper weights cache (downloaded once)
+      - ./scripts:/data/scripts       # live-editable helper scripts
+      - ./output:/data/output         # finished videos archived here (on the host)
+      - ./fonts:/usr/share/fonts/custom:ro  # subtitle fonts (drop your .ttf here)
+      - ./cookies:/data/cookies:ro    # optional: douyin.txt / bilibili.txt cookies
+
+volumes:
+  n8n_data:
+  work_data:
+  model_data:

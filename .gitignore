@@ -1,0 +1,15 @@
+# Secrets
+.env
+cookies/*.txt
+
+# Job scratch / outputs (if ever written to host)
+work/
+output/
+*.mp4
+*.wav
+*.mp3
+*.srt
+
+# OS
+.DS_Store
+Thumbs.db

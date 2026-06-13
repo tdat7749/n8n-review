@@ -1,0 +1,8 @@
+# Danh sách video cần xử lý — mỗi dòng 1 URL, xử lý theo thứ tự từ trên xuống.
+# Dòng bắt đầu bằng # bị bỏ qua. Video dài bị dừng giữa chừng sẽ được resume
+# đúng phần còn dở ở lần chạy sau (tracking trong state.db).
+#
+# Ví dụ (thay bằng URL thật):
+# https://www.youtube.com/watch?v=W8F3nel6zoI
+# https://www.youtube.com/watch?v=XY76YxP7RkE
+https://www.youtube.com/watch?v=sT1OgdunFIs

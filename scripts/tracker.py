@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""tracker.py — channel crawl state + resume (SQLite).
+
+Reads a list of channel/account URLs from channels.txt, enumerates each
+channel's videos with yt-dlp (metadata only), and records them oldest->newest
+in a SQLite database so runs resume from the last processed video.
+
+Commands
+  sync                          Enumerate all channels, insert newly found videos.
+  next  [--limit N]             Print next N pending videos as JSON, mark them 'queued'.
+  run   [--limit N]             sync, then next  (what the n8n workflow calls).
+  mark  --id ID --status S      Update a video's status (done|failed|discovered).
+        [--parts N] [--error M]
+  requeue                       Reset stuck 'queued' rows back to 'discovered'.
+  stats                         Print a status summary.
+
+Env
+  STATE_DB        default /data/work/state.db
+  CHANNELS_FILE   default /data/scripts/channels.txt
+  COOKIE_DIR      default /data/cookies
+  CRAWL_REVERSE   default 1  (1 = treat yt-dlp's native order as newest-first and
+                              flip to oldest-first; 0 = keep native order)
+"""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import hashlib
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+STATE_DB = os.environ.get("STATE_DB", "/data/work/state.db")
+CHANNELS_FILE = os.environ.get("CHANNELS_FILE", "/data/scripts/channels.txt")
+VIDEOS_FILE = os.environ.get("VIDEOS_FILE", "/data/scripts/videos.txt")
+COOKIE_DIR = os.environ.get("COOKIE_DIR", "/data/cookies")
+DEFAULT_REVERSE = os.environ.get("CRAWL_REVERSE", "1") != "0"
+
+COOKIE_SITES = ["douyin", "bilibili", "kuaishou", "weibo", "xiaohongshu", "xigua"]
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def log(*a):
+    print(*a, file=sys.stderr)
+
+
+# --- database --------------------------------------------------------------
+def db() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(STATE_DB), exist_ok=True)
+    conn = sqlite3.connect(STATE_DB)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS channels (
+            id          INTEGER PRIMARY KEY,
+            url         TEXT UNIQUE,
+            label       TEXT,
+            reverse     INTEGER DEFAULT 1,
+            last_synced TEXT
+        );
+        CREATE TABLE IF NOT EXISTS videos (
+            id            INTEGER PRIMARY KEY,
+            channel_id    INTEGER NOT NULL,
+            video_id      TEXT NOT NULL,
+            url           TEXT,
+            title         TEXT,
+            upload_date   TEXT,
+            position      INTEGER,
+            status        TEXT DEFAULT 'discovered',
+            parts         INTEGER DEFAULT 0,
+            parts_total   INTEGER DEFAULT 0,
+            parts_done    INTEGER DEFAULT 0,
+            work_dir      TEXT,
+            error         TEXT,
+            discovered_at TEXT,
+            processed_at  TEXT,
+            UNIQUE(channel_id, video_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_videos_status ON videos(status, position, id);
+        """
+    )
+    # Backfill columns for DBs created by an older schema (ignore if present).
+    for col, ddl in (("parts_total", "INTEGER DEFAULT 0"),
+                     ("parts_done", "INTEGER DEFAULT 0"),
+                     ("work_dir", "TEXT")):
+        try:
+            conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {ddl}")
+        except sqlite3.OperationalError:
+            pass
+    conn.commit()
+    return conn
+
+
+# --- channel enumeration ---------------------------------------------------
+def cookie_args(url: str):
+    host = re.sub(r"^https?://([^/]+)/.*", r"\1", url).lower()
+    for name in COOKIE_SITES:
+        path = os.path.join(COOKIE_DIR, f"{name}.txt")
+        if name in host and os.path.isfile(path):
+            return ["--cookies", path]
+    return []
+
+
+def enumerate_channel(url: str):
+    """Return a list of {video_id, url, title, upload_date} in yt-dlp native order."""
+    cmd = [
+        "yt-dlp", "--flat-playlist", "--dump-json", "--no-warnings",
+        "--ignore-errors", *cookie_args(url), url,
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    entries = []
+    for line in proc.stdout.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        vid = e.get("id")
+        if not vid:
+            continue
+        entries.append({
+            "video_id": str(vid),
+            "url": e.get("webpage_url") or e.get("url") or vid,
+            "title": e.get("title") or "",
+            "upload_date": e.get("upload_date") or "",
+        })
+    if not entries:
+        log(f"[warn] no entries for {url}\n{proc.stderr.decode('utf-8','replace')[-500:]}")
+    return entries
+
+
+def read_channels_file():
+    """Parse channels.txt -> list of (url, label, reverse)."""
+    if not os.path.isfile(CHANNELS_FILE):
+        log(f"[warn] channels file not found: {CHANNELS_FILE}")
+        return []
+    out = []
+    with open(CHANNELS_FILE, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            # "url | label | newest-first"
+            parts = [p.strip() for p in line.split("|")]
+            url = parts[0]
+            label = parts[1] if len(parts) > 1 and parts[1] else url
+            reverse = DEFAULT_REVERSE
+            flags = " ".join(parts[2:]).lower()
+            if "newest-first" in flags or "norev" in flags:
+                reverse = False
+            out.append((url, label, reverse))
+    return out
+
+
+def video_id_from_url(url: str) -> str:
+    m = re.search(r"(?:v=|youtu\.be/|/video/|/watch/|/video/av)([A-Za-z0-9_-]{6,})", url)
+    if m:
+        return m.group(1)
+    return "u" + hashlib.md5(url.encode()).hexdigest()[:12]
+
+
+def read_videos_file():
+    """Parse videos.txt -> list of individual video URLs (order preserved)."""
+    if not os.path.isfile(VIDEOS_FILE):
+        return []
+    urls = []
+    with open(VIDEOS_FILE, encoding="utf-8") as f:
+        for raw in f:
+            line = raw.split("#", 1)[0].strip()
+            if line:
+                urls.append(line.split("|")[0].strip())
+    return urls
+
+
+def sync_videos_file(conn):
+    """Insert individual video URLs from videos.txt under a '(file list)' channel,
+    preserving file order (which is the oldest->newest processing order)."""
+    urls = read_videos_file()
+    if not urls:
+        return 0
+    conn.execute("INSERT INTO channels(url,label,reverse) VALUES('__file__','(file list)',0) "
+                 "ON CONFLICT(url) DO NOTHING")
+    ch_id = conn.execute("SELECT id FROM channels WHERE url='__file__'").fetchone()["id"]
+    pos = conn.execute("SELECT COALESCE(MAX(position),0) m FROM videos WHERE channel_id=?",
+                       (ch_id,)).fetchone()["m"]
+    new = 0
+    for u in urls:
+        vid = video_id_from_url(u)
+        if conn.execute("SELECT 1 FROM videos WHERE channel_id=? AND video_id=?",
+                        (ch_id, vid)).fetchone():
+            continue
+        pos += 1
+        conn.execute("INSERT INTO videos(channel_id,video_id,url,position,status,discovered_at) "
+                     "VALUES(?,?,?,?,'discovered',?)", (ch_id, vid, u, pos, now()))
+        new += 1
+    conn.commit()
+    log(f"[sync] (file list): {len(urls)} listed, {new} new")
+    return new
+
+
+# --- orchestrator helpers (imported by process.py) -------------------------
+def add_url(conn, url):
+    """Ensure a single given URL exists as a video (under '(file list)') and
+    return it marked in_progress — used when a link is submitted directly."""
+    conn.execute("INSERT INTO channels(url,label,reverse) VALUES('__file__','(file list)',0) "
+                 "ON CONFLICT(url) DO NOTHING")
+    ch_id = conn.execute("SELECT id FROM channels WHERE url='__file__'").fetchone()["id"]
+    vid = video_id_from_url(url)
+    row = conn.execute("SELECT * FROM videos WHERE channel_id=? AND video_id=?",
+                       (ch_id, vid)).fetchone()
+    if not row:
+        pos = conn.execute("SELECT COALESCE(MAX(position),0) m FROM videos WHERE channel_id=?",
+                           (ch_id,)).fetchone()["m"] + 1
+        conn.execute("INSERT INTO videos(channel_id,video_id,url,position,status,discovered_at) "
+                     "VALUES(?,?,?,?,'discovered',?)", (ch_id, vid, url, pos, now()))
+    # Explicit resubmit = process fresh: reset progress so a previously-done
+    # video re-renders (queue-based resume keeps parts_done via claim_next).
+    conn.execute("UPDATE videos SET status='in_progress', parts_done=0, parts_total=0, "
+                 "error=NULL WHERE channel_id=? AND video_id=?", (ch_id, vid))
+    conn.commit()
+    return dict(conn.execute("SELECT * FROM videos WHERE channel_id=? AND video_id=?",
+                             (ch_id, vid)).fetchone())
+
+
+def claim_next(conn):
+    """Return the next video to work on (resume an in_progress one first, else
+    the next discovered), marking it in_progress. None if nothing pending."""
+    r = conn.execute("SELECT * FROM videos WHERE status='in_progress' "
+                     "ORDER BY position, id LIMIT 1").fetchone()
+    if not r:
+        r = conn.execute("SELECT * FROM videos WHERE status='discovered' "
+                         "ORDER BY position, id LIMIT 1").fetchone()
+    if not r:
+        return None
+    conn.execute("UPDATE videos SET status='in_progress' WHERE id=?", (r["id"],))
+    conn.commit()
+    return dict(r)
+
+
+def set_work_dir(conn, vid, wd):
+    conn.execute("UPDATE videos SET work_dir=? WHERE id=?", (wd, vid)); conn.commit()
+
+
+def set_parts_total(conn, vid, n):
+    conn.execute("UPDATE videos SET parts_total=? WHERE id=?", (n, vid)); conn.commit()
+
+
+def set_parts_done(conn, vid, d):
+    conn.execute("UPDATE videos SET parts_done=MAX(parts_done, ?) WHERE id=?", (d, vid)); conn.commit()
+
+
+def finish(conn, vid):
+    conn.execute("UPDATE videos SET status='done', processed_at=? WHERE id=?", (now(), vid)); conn.commit()
+
+
+def fail(conn, vid, err):
+    conn.execute("UPDATE videos SET status='failed', error=?, processed_at=? WHERE id=?",
+                 (str(err)[:500], now(), vid)); conn.commit()
+
+
+# --- commands --------------------------------------------------------------
+def cmd_sync(conn):
+    channels = read_channels_file()
+    total_new = 0
+    total_new += sync_videos_file(conn)
+    for url, label, reverse in channels:
+        conn.execute(
+            "INSERT INTO channels(url,label,reverse) VALUES(?,?,?) "
+            "ON CONFLICT(url) DO UPDATE SET label=excluded.label, reverse=excluded.reverse",
+            (url, label, 1 if reverse else 0),
+        )
+        ch = conn.execute("SELECT id FROM channels WHERE url=?", (url,)).fetchone()
+        ch_id = ch["id"]
+
+        entries = enumerate_channel(url)
+        if reverse:
+            entries = list(reversed(entries))  # native newest-first -> oldest-first
+
+        row = conn.execute(
+            "SELECT COALESCE(MAX(position),0) AS m FROM videos WHERE channel_id=?", (ch_id,)
+        ).fetchone()
+        pos = row["m"]
+
+        new_here = 0
+        for e in entries:
+            exists = conn.execute(
+                "SELECT 1 FROM videos WHERE channel_id=? AND video_id=?",
+                (ch_id, e["video_id"]),
+            ).fetchone()
+            if exists:
+                continue
+            pos += 1
+            conn.execute(
+                "INSERT INTO videos(channel_id,video_id,url,title,upload_date,position,"
+                "status,discovered_at) VALUES(?,?,?,?,?,?,'discovered',?)",
+                (ch_id, e["video_id"], e["url"], e["title"], e["upload_date"], pos, now()),
+            )
+            new_here += 1
+        conn.execute("UPDATE channels SET last_synced=? WHERE id=?", (now(), ch_id))
+        conn.commit()
+        log(f"[sync] {label}: {len(entries)} listed, {new_here} new")
+        total_new += new_here
+    return total_new
+
+
+def cmd_next(conn, limit):
+    rows = conn.execute(
+        "SELECT v.id, v.video_id, v.url, v.title, v.position, c.label AS channel "
+        "FROM videos v JOIN channels c ON c.id=v.channel_id "
+        "WHERE v.status='discovered' ORDER BY v.position ASC, v.id ASC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        conn.execute("UPDATE videos SET status='queued' WHERE id=?", (r["id"],))
+        out.append({
+            "id": r["id"], "video_id": r["video_id"], "url": r["url"],
+            "title": r["title"], "channel": r["channel"], "position": r["position"],
+        })
+    conn.commit()
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def cmd_mark(conn, vid_id, status, parts, error):
+    conn.execute(
+        "UPDATE videos SET status=?, parts=COALESCE(?,parts), error=?, processed_at=? WHERE id=?",
+        (status, parts, error, now(), vid_id),
+    )
+    conn.commit()
+    log(f"[mark] video #{vid_id} -> {status}")
+
+
+def cmd_requeue(conn):
+    n = conn.execute(
+        "UPDATE videos SET status='discovered' WHERE status='queued'"
+    ).rowcount
+    conn.commit()
+    log(f"[requeue] {n} stuck rows reset to discovered")
+
+
+def cmd_stats(conn):
+    rows = conn.execute(
+        "SELECT c.label, v.status, COUNT(*) n FROM videos v "
+        "JOIN channels c ON c.id=v.channel_id GROUP BY c.label, v.status ORDER BY c.label"
+    ).fetchall()
+    for r in rows:
+        print(f"{r['label']:30s} {r['status']:12s} {r['n']}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("sync")
+    p_next = sub.add_parser("next"); p_next.add_argument("--limit", type=int, default=1)
+    p_run = sub.add_parser("run"); p_run.add_argument("--limit", type=int, default=1)
+    p_mark = sub.add_parser("mark")
+    p_mark.add_argument("--id", type=int, required=True)
+    p_mark.add_argument("--status", required=True)
+    p_mark.add_argument("--parts", type=int, default=None)
+    p_mark.add_argument("--error", default=None)
+    sub.add_parser("requeue")
+    sub.add_parser("stats")
+    args = ap.parse_args()
+
+    conn = db()
+    if args.cmd == "sync":
+        cmd_sync(conn)
+    elif args.cmd == "next":
+        cmd_next(conn, args.limit)
+    elif args.cmd == "run":
+        cmd_sync(conn)
+        cmd_next(conn, args.limit)
+    elif args.cmd == "mark":
+        cmd_mark(conn, args.id, args.status, args.parts, args.error)
+    elif args.cmd == "requeue":
+        cmd_requeue(conn)
+    elif args.cmd == "stats":
+        cmd_stats(conn)
+
+
+if __name__ == "__main__":
+    main()

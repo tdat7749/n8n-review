@@ -1,0 +1,44 @@
+{
+  "name": "ZH→VI Auto Pipeline (process.py orchestrator)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": { "interval": [ { "field": "hours", "hoursInterval": 6 } ] }
+      },
+      "id": "n1-schedule",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [ -400, 300 ]
+    },
+    {
+      "parameters": {
+        "command": "python3 /data/scripts/process.py"
+      },
+      "id": "n2-process",
+      "name": "Process next video",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [ -180, 300 ],
+      "notes": "Fully autonomous: syncs channels.txt + videos.txt, claims the next pending (or resumes an in-progress) video, runs download→transcribe→AI subtitle-region→translate(batched)→split→render(blur cover + VI voice/subs)→archive to ./output, and updates tracking. One video per run. Set PUBLISH=1 in .env to also post via Zernio. Quality/voice/model all come from .env — no manual steps."
+    },
+    {
+      "parameters": {
+        "content": "## Fully automated ZH→VI pipeline\n**Schedule → process.py** does everything autonomously and is resumable.\n\nInputs (edit, no redeploy):\n- `scripts/videos.txt` — individual video links\n- `scripts/channels.txt` — channel/account URLs (oldest→newest)\n\nConfig in `.env`: GEMINI/ZERNIO keys, `WHISPER_MODEL`, `TTS_VOICE`, `QUALITY` (best for production), `PUBLISH` (1 to post).\n\nOutput: `./output/<Vietnamese title>/`. State/resume: `/data/work/state.db` (`tracker.py stats`).\n\nGPU desktop later: set `WHISPER_DEVICE=cuda` + `WHISPER_MODEL=large-v3` + `gpus: all`.",
+        "height": 280,
+        "width": 460
+      },
+      "id": "note1",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [ -400, -40 ]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": { "main": [ [ { "node": "Process next video", "type": "main", "index": 0 } ] ] }
+  },
+  "settings": { "executionOrder": "v1" },
+  "active": false,
+  "pinData": {}
+}

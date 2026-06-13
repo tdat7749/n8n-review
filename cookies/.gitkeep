@@ -1,0 +1,5 @@
+# Place Netscape-format cookie files here for sites that need login, e.g.:
+#   cookies/douyin.txt
+#   cookies/bilibili.txt
+# Export with a browser extension ("Get cookies.txt LOCALLY") while logged in.
+# download.sh auto-detects a matching file per source domain.

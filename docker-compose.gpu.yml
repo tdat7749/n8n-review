@@ -1,0 +1,23 @@
+# GPU override — use on a machine with an NVIDIA GPU (e.g. RTX 3060 Ti).
+#
+# Prereqs on the host:
+#   1. NVIDIA driver installed.
+#   2. NVIDIA Container Toolkit (Docker Desktop on Windows+WSL2 supports `gpus`).
+#
+# Build + run (combines base compose with this override):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml build
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#
+# Whisper then runs on CUDA (float16) — ~10-30x faster than CPU — and uses the
+# larger, more accurate large-v3 model. edge-tts/ffmpeg stay on CPU.
+services:
+  n8n:
+    build:
+      context: .
+      args:
+        GPU: "1"
+    gpus: all
+    environment:
+      - WHISPER_DEVICE=cuda
+      - WHISPER_MODEL=large-v3
+      - WHISPER_COMPUTE=float16
