@@ -70,7 +70,7 @@ RUN curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x8
 # Pre-create the n8n data dir owned by `node` so the empty named volume mounted
 # there inherits node ownership on first init (otherwise it's root-owned and
 # n8n -> EACCES). Same for the /data scratch/model dirs.
-RUN mkdir -p /data/work /data/models /data/scripts /data/cookies /home/node/.n8n \
+RUN mkdir -p /data/work /data/models /data/state /data/scripts /data/cookies /home/node/.n8n \
     && chown -R node:node /data /home/node/.n8n
 
 COPY scripts/ /data/scripts/

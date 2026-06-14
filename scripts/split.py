@@ -21,6 +21,9 @@ import os
 import re
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pipelog import log  # noqa: E402
+
 SRT_TIME = re.compile(
     r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)"
 )
@@ -78,6 +81,7 @@ def main():
 
     # Short enough -> single part.
     if total <= MAXLEN or len(segs) < 2:
+        log(f"{total:.0f}s <= max {MAXLEN:.0f}s -> 1 part")
         out_srt = os.path.join(work_dir, "vi.part1.srt")
         write_part_srt(out_srt, segs, 0.0)
         print(json.dumps([{
@@ -88,6 +92,7 @@ def main():
 
     num = max(2, math.ceil(total / TARGET))
     ideal = total / num
+    log(f"{total:.0f}s -> {num} parts (~{ideal:.0f}s each, target {TARGET:.0f}s)")
 
     parts = []
     cur, part_start = [], 0.0

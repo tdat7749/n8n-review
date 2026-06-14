@@ -1,0 +1,6 @@
+# Shell + Python scripts run inside the Linux container (bind-mounted from the
+# host). Force LF so a Windows checkout (core.autocrlf) can't smuggle CRLF in and
+# break bash — `set -euo pipefail\r` => "invalid option name". Keep these LF.
+*.sh  text eol=lf
+*.py  text eol=lf
+*.txt text eol=lf

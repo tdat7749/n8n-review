@@ -9,7 +9,9 @@
 #   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 #
 # Whisper then runs on CUDA (float16) — ~10-30x faster than CPU — and uses the
-# larger, more accurate large-v3 model. edge-tts/ffmpeg stay on CPU.
+# larger, more accurate large-v3 model. The final video re-encode also moves to
+# the GPU (h264_nvenc) — the other heavy CPU step, run once per ~10-min part.
+# edge-tts stays on CPU.
 services:
   n8n:
     build:
@@ -21,3 +23,10 @@ services:
       - WHISPER_DEVICE=cuda
       - WHISPER_MODEL=large-v3
       - WHISPER_COMPUTE=float16
+      # GPU-accelerated H.264 encoding in dub_and_render.py (auto-falls back to
+      # libx264 if NVENC can't run). Tune quality with NVENC_CQ / NVENC_PRESET.
+      - VIDEO_ENCODER=nvenc
+      # NVENC/NVDEC need the driver's "video" capability mounted into the
+      # container; the toolkit default (compute,utility) omits it, so h264_nvenc
+      # would fail with "Cannot load libnvidia-encode.so.1" without this.
+      - NVIDIA_DRIVER_CAPABILITIES=all

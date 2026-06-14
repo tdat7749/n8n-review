@@ -16,24 +16,65 @@ services:
       - TZ=${TZ:-Asia/Ho_Chi_Minh}
       # Local single-machine use; set to true behind HTTPS/reverse proxy.
       - N8N_SECURE_COOKIE=false
+      # n8n 2.0 DISABLES the Execute Command node by default (it can run arbitrary
+      # shell commands). This whole pipeline IS a Schedule -> Execute Command(python3
+      # process.py) workflow, so re-enable it. NODES_EXCLUDE=[] = exclude nothing.
+      # OK here: single-user, trusted, localhost-only box. Do NOT use [] if you ever
+      # expose this n8n to other users — exclude what you don't need instead.
+      - NODES_EXCLUDE=[]
       # Allow Code nodes to require built-in modules if you extend them.
       - NODE_FUNCTION_ALLOW_BUILTIN=*
       - NODE_FUNCTION_ALLOW_EXTERNAL=*
       # Bump payload limit so large base64 video bodies don't get rejected.
       - N8N_PAYLOAD_SIZE_MAX=256
       # --- Pipeline config (read by Execute Command env / HTTP nodes) ---
+      # Gemini keys: GEMINI_API_KEYS is a comma/space/newline list (rotated when a
+      # key hits its daily quota); GEMINI_API_KEY is the single-key fallback.
       - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - GEMINI_API_KEYS=${GEMINI_API_KEYS:-}
+      # Free-tier budget per key: requests/DAY (rotation trigger) + requests/MIN
+      # (pacing). Usage is tracked in GEMINI_USAGE_DB (resets ~midnight US Pacific).
+      - GEMINI_RPD_PER_KEY=${GEMINI_RPD_PER_KEY:-20}
+      - GEMINI_RPM_PER_KEY=${GEMINI_RPM_PER_KEY:-10}
+      - GEMINI_USAGE_DB=/data/state/gemini_usage.json
       - WHISPER_MODEL=${WHISPER_MODEL:-medium}
       - WHISPER_THREADS=${WHISPER_THREADS:-8}
-      - TTS_CONCURRENCY=${TTS_CONCURRENCY:-8}
+      # Final-encode codec: cpu (libx264) | nvenc (GPU). The GPU override
+      # (docker-compose.gpu.yml) flips this to nvenc; default cpu.
+      - VIDEO_ENCODER=${VIDEO_ENCODER:-cpu}
+      # Parallel edge-tts calls. Kept modest (4) on purpose: high concurrency is
+      # the main trigger of edge-tts "NoAudioReceived" throttling. Raise only if
+      # you see no NoAudioReceived warnings in the logs.
+      - TTS_CONCURRENCY=${TTS_CONCURRENCY:-4}
+      # Retries per segment before edge-tts gives up (then logs [audit] + silence).
+      - TTS_RETRIES=${TTS_RETRIES:-8}
+      # Extra Gemini passes to fill any segments left blank (then translate_audit.json).
+      - TRANSLATE_RETRY_ROUNDS=${TRANSLATE_RETRY_ROUNDS:-2}
+      # Translate batch sizing: gemini.compute_batch_size() picks the largest batch
+      # whose JSON answer stays under MAX_OUTPUT_TOKENS*SAFETY (so a video is the
+      # FEWEST requests possible), capped by TRANSLATE_BATCH_CAP. Set TRANSLATE_BATCH
+      # to a number to override the algorithm entirely.
+      - TRANSLATE_MAX_OUTPUT_TOKENS=${TRANSLATE_MAX_OUTPUT_TOKENS:-65536}
+      - TRANSLATE_TOKEN_SAFETY=${TRANSLATE_TOKEN_SAFETY:-0.8}
+      - TRANSLATE_EST_TOKENS_PER_SEG=${TRANSLATE_EST_TOKENS_PER_SEG:-55}
+      - TRANSLATE_BATCH_CAP=${TRANSLATE_BATCH_CAP:-600}
+      - TRANSLATE_BATCH=${TRANSLATE_BATCH:-}
       - TTS_VOICE=${TTS_VOICE:-vi-VN-HoaiMyNeural}
       - ORIG_AUDIO_VOLUME=${ORIG_AUDIO_VOLUME:-0.06}
       - SUB_COVER_BOX=${SUB_COVER_BOX:-1}
       - SUB_COVER_HEIGHT=${SUB_COVER_HEIGHT:-0.24}
       - SUB_FONT=${SUB_FONT:-Be Vietnam Pro}
       - SUB_UPPERCASE=${SUB_UPPERCASE:-1}
-      # Crawl / resume state
-      - STATE_DB=/data/work/state.db
+      # Gaussian-blur passes over the Chinese-sub band (CPU filter = the main
+      # render cost). 1 = fastest (single pass); bump to 2 if the band looks blocky.
+      - SUB_BLUR_STEPS=${SUB_BLUR_STEPS:-1}
+      # Render this many ~10-min parts in parallel (bounded by GPU NVENC sessions
+      # and CPU cores; 3 is good on 12 cores + RTX 3060 Ti). Total edge-tts load =
+      # PARTS_CONCURRENCY x TTS_CONCURRENCY, so TTS_CONCURRENCY is kept at 3.
+      - PARTS_CONCURRENCY=${PARTS_CONCURRENCY:-3}
+      # Crawl / resume state. state.db lives on a NAMED volume (ext4), NOT the
+      # Windows bind mount below — SQLite WAL is unreliable over drvfs/9p.
+      - STATE_DB=/data/state/state.db
       - CHANNELS_FILE=/data/scripts/channels.txt
       - VIDEOS_FILE=/data/scripts/videos.txt
       - COOKIE_DIR=/data/cookies
@@ -55,14 +96,18 @@ services:
       - ZERNIO_TIKTOK_PRIVACY=${ZERNIO_TIKTOK_PRIVACY:-PUBLIC_TO_EVERYONE}
     volumes:
       - n8n_data:/home/node/.n8n      # n8n DB, credentials, workflows
-      - work_data:/data/work          # per-job scratch space
+      # Per-video downloads + intermediates (video, audio, zh.srt, vi.srt, parts,
+      # final_part*.mp4, audits) — host-visible at D:\n8n-review\output\work\<id>.
+      - ./output/work:/data/work
+      # Finished videos: D:\n8n-review\output\<Vietnamese title>\ (distinct from work/).
+      - ./output:/data/output
+      - state_data:/data/state        # state.db + gemini_usage.json (ext4: SQLite-safe)
       - model_data:/data/models       # whisper weights cache (downloaded once)
       - ./scripts:/data/scripts       # live-editable helper scripts
-      - ./output:/data/output         # finished videos archived here (on the host)
       - ./fonts:/usr/share/fonts/custom:ro  # subtitle fonts (drop your .ttf here)
       - ./cookies:/data/cookies:ro    # optional: douyin.txt / bilibili.txt cookies
 
 volumes:
   n8n_data:
-  work_data:
+  state_data:
   model_data:

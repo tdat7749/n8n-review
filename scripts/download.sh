@@ -12,6 +12,9 @@
 #   {job_id, work_dir, domain, quality, video, audio, width, height, duration, title}
 set -euo pipefail
 
+# Timestamped logging to stderr (stdout is reserved for the final JSON line).
+log(){ printf '[%s] [download] %s\n' "$(date +'%Y-%m-%d %H:%M:%S')" "$*" >&2; }
+
 URL="${1:?usage: download.sh <url> [job_id]}"
 JOB_ID="${2:-$(date +%Y%m%d-%H%M%S)-$RANDOM}"
 WORK_ROOT="${WORK_ROOT:-/data/work}"
@@ -34,6 +37,7 @@ case "$HOST" in
   *ixigua.com)                       DOMAIN=xigua ;;
   *weibo.com|*weibo.cn)              DOMAIN=weibo ;;
 esac
+log "domain=$DOMAIN quality=$QUALITY host=$HOST"
 
 # --- 2. quality -> yt-dlp format ('best' = no height cap = largest frame) ---
 case "$QUALITY" in
@@ -78,12 +82,15 @@ if [[ "$MAX_SECONDS" =~ ^[0-9]+$ ]] && [ "$MAX_SECONDS" -gt 0 ]; then
 fi
 
 VIDEO_OUT="$WORK_DIR/video.%(ext)s"
+[ "${#SECT[@]}" -gt 0 ] && log "TEST mode: first ${MAX_SECONDS}s only"
+log "downloading with yt-dlp (format: $FMT) …"
 # Prefer H.264 (faster/most compatible) then highest resolution. Retry the whole
 # download a few times — googlevideo throws transient 5xx mid-stream.
 attempt=0
 until yt-dlp \
         "${COOKIE_ARGS[@]}" "${EXTRA[@]}" "${SECT[@]}" \
         --no-playlist --retries 10 --fragment-retries 10 --retry-sleep 3 \
+        --concurrent-fragments 4 \
         --sleep-requests 1 --min-sleep-interval 1 --max-sleep-interval 4 \
         -f "$FMT" -S "vcodec:h264,res,fps" --merge-output-format mp4 \
         --print-to-file '%(title)s' "$WORK_DIR/title.txt" \
@@ -101,6 +108,7 @@ if [ "${VIDEO_FILE##*.}" != "mp4" ]; then
 fi
 
 # --- 6. audio for whisper + probe metadata ---------------------------------
+log "extracting 16kHz mono WAV for transcription …"
 AUDIO_FILE="$WORK_DIR/audio.wav"
 ffmpeg -nostdin -y -i "$VIDEO_FILE" -vn -ac 1 -ar 16000 "$AUDIO_FILE" 1>&2
 
@@ -108,6 +116,7 @@ WH="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of
 WIDTH="${WH%%,*}"; HEIGHT="${WH##*,}"
 DURATION="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$VIDEO_FILE" | cut -d. -f1)"
 TITLE="$(head -n1 "$WORK_DIR/title.txt" 2>/dev/null || echo '')"
+log "downloaded ${WIDTH:-?}x${HEIGHT:-?}, ${DURATION:-?}s -> $VIDEO_FILE"
 
 python3 - "$JOB_ID" "$WORK_DIR" "$DOMAIN" "$QUALITY" "$VIDEO_FILE" "$AUDIO_FILE" \
               "${WIDTH:-0}" "${HEIGHT:-0}" "${DURATION:-0}" "$TITLE" <<'PY'

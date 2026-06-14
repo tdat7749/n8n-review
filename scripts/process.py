@@ -12,11 +12,11 @@ Each finished part bumps parts_done in the DB. If the process dies mid-video,
 the next run re-claims the same (in_progress) video and continues from
 parts_done+1. When a video is fully done it advances to the next one.
 
-Usage:  process.py [--parts N] [--publish]
-  --parts N   process at most N remaining parts this run (0 = all, default)
-  --publish   also publish each part via Zernio (else PUBLISH env: 1/0)
+Translation runs on the Gemini free tier (limited requests/day). If all API keys
+run out mid-translation, translate_srt.py checkpoints and exits 3; we treat that
+as a RESUMABLE PAUSE (video stays queued), not a failure.
 
-Env: GEMINI_API_KEY, TTS_VOICE, ZERNIO_* (for publish), STATE_DB, etc.
+Usage:  process.py [--url U] [--parts N] [--quality Q] [--max-seconds S] [--publish]
 """
 import argparse
 import json
@@ -25,18 +25,19 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tracker  # noqa: E402
+from pipelog import log, banner, Timer, human  # noqa: E402
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 WORK_ROOT = os.environ.get("WORK_ROOT", "/data/work")
 OUTPUT_ROOT = os.environ.get("OUTPUT_ROOT", "/data/output")
 TTS_VOICE = os.environ.get("TTS_VOICE", "vi-VN-NamMinhNeural")
 
-
-def log(*a):
-    print(*a, file=sys.stderr, flush=True)
+TRANSLATE_QUOTA_EXIT = 3   # translate_srt.py exit code = "paused, out of quota"
 
 
 def sh(cmd, **kw):
@@ -70,7 +71,14 @@ def ensure(path):
 
 
 def py(script, *args):
+    """Run a stage script; raise on non-zero exit."""
     sh(["python3", os.path.join(SCRIPTS, script), *args])
+
+
+def py_rc(script, *args):
+    """Run a stage script; return its exit code (don't raise)."""
+    return subprocess.run(["python3", os.path.join(SCRIPTS, script), *args],
+                          stdin=subprocess.DEVNULL, stderr=sys.stderr).returncode
 
 
 def main():
@@ -83,13 +91,12 @@ def main():
                     default=os.environ.get("PUBLISH", "0") == "1")
     args = ap.parse_args()
 
-    # Production downloads the largest/highest-quality stream by default; pass
-    # --quality low + --max-seconds for fast low-res short test downloads.
     if args.quality:
         os.environ["QUALITY"] = args.quality
     if args.max_seconds:
         os.environ["MAX_SECONDS"] = str(args.max_seconds)
 
+    run_t0 = time.time()
     conn = tracker.db()
     if args.url:
         job = tracker.add_url(conn, args.url)   # submit one link directly
@@ -97,7 +104,7 @@ def main():
         tracker.cmd_sync(conn)                  # discover channels + videos files
         job = tracker.claim_next(conn)
     if not job:
-        log("[process] nothing pending — done")
+        log("nothing pending — done")
         return
 
     vid_id = job["id"]
@@ -106,7 +113,9 @@ def main():
     wd = os.path.join(WORK_ROOT, video_key)
     os.makedirs(wd, exist_ok=True)
     tracker.set_work_dir(conn, vid_id, wd)
-    log(f"[process] video #{vid_id} {video_key}  parts_done={job.get('parts_done',0)}")
+    banner(f"video #{vid_id}  {video_key}  (parts_done={job.get('parts_done', 0) or 0})")
+    log(f"url: {url}")
+    log(f"work dir: {wd}")
 
     try:
         video = os.path.join(wd, "video.mp4")
@@ -117,36 +126,55 @@ def main():
         region_json = os.path.join(wd, "region.json")
         parts_json = os.path.join(wd, "parts.json")
 
-        # 1) download (+ audio extract) — download.sh writes both into wd
-        if not (ensure(video) and ensure(audio)):
-            log("[1] download + audio")
-            sh(["bash", os.path.join(SCRIPTS, "download.sh"), url, video_key],
-               stdout=sys.stderr)
+        # 1) download (+ audio extract)
+        if ensure(video) and ensure(audio):
+            log("[1/6] download — skip (video.mp4 + audio.wav cached)")
+        else:
+            with Timer("[1/6] download + audio"):
+                sh(["bash", os.path.join(SCRIPTS, "download.sh"), url, video_key],
+                   stdout=sys.stderr)
         # 2) transcribe
-        if not ensure(zh):
-            log("[2] transcribe (zh)")
-            py("transcribe.py", audio, zh)
+        if ensure(zh):
+            log("[2/6] transcribe — skip (zh.srt cached)")
+        else:
+            with Timer("[2/6] transcribe (zh, Whisper)"):
+                py("transcribe.py", audio, zh)
         # 3) detect Chinese-subtitle region (AI, once)
-        if not ensure(region_json):
-            log("[3] detect Chinese-sub region (Gemini Vision)")
-            py("detect_sub_region.py", video, region_json)
+        if ensure(region_json):
+            log("[3/6] detect sub-region — skip (region.json cached)")
+        else:
+            with Timer("[3/6] detect Chinese-sub region (Gemini Vision)"):
+                py("detect_sub_region.py", video, region_json)
         region = json.load(open(region_json, encoding="utf-8"))
         cover = ""
         if region.get("present"):
             cover = f"{region['x']},{region['y']},{region['w']},{region['h']}"
-        # 4) translate + title
-        if not ensure(vi):
-            log("[4] translate + title (Gemini)")
-            py("translate_srt.py", zh, vi, title_txt)
+        # 4) translate + title  (resumable; may pause on quota)
+        if ensure(vi):
+            log("[4/6] translate — skip (vi.srt cached)")
+        else:
+            with Timer("[4/6] translate + title (Gemini, multi-key)"):
+                rc = py_rc("translate_srt.py", zh, vi, title_txt)
+            if rc == TRANSLATE_QUOTA_EXIT:
+                banner("PAUSED — Gemini daily quota exhausted on all keys")
+                log("translation checkpointed (vi_partial.json); video stays queued.")
+                log("re-run after the daily quota resets, or add more keys to .env.")
+                return                       # graceful stop — NOT a failure
+            if rc != 0:
+                raise RuntimeError(f"translate_srt.py failed (exit {rc})")
         title = (open(title_txt, encoding="utf-8").read().strip()
                  if ensure(title_txt) else (job.get("title") or "Review"))
+        log(f"title: {title}")
+        tracker.set_title(conn, vid_id, title)   # store VI title for stats/export
         # 5) split
-        if not ensure(parts_json):
-            log("[5] split")
-            dur = probe_duration(video)
-            out = sh_out(["python3", os.path.join(SCRIPTS, "split.py"), vi, str(dur), wd])
-            parts = json.loads(out.strip().splitlines()[-1])
-            json.dump(parts, open(parts_json, "w", encoding="utf-8"))
+        if ensure(parts_json):
+            log("[5/6] split — skip (parts.json cached)")
+        else:
+            with Timer("[5/6] split into parts"):
+                dur = probe_duration(video)
+                out = sh_out(["python3", os.path.join(SCRIPTS, "split.py"), vi, str(dur), wd])
+                parts = json.loads(out.strip().splitlines()[-1])
+                json.dump(parts, open(parts_json, "w", encoding="utf-8"))
         parts = json.load(open(parts_json, encoding="utf-8"))
         total = len(parts)
         tracker.set_parts_total(conn, vid_id, total)
@@ -154,18 +182,24 @@ def main():
         out_dir = os.path.join(OUTPUT_ROOT, safe_name(title))
         os.makedirs(out_dir, exist_ok=True)
 
-        done = job.get("parts_done", 0) or 0
-        budget = args.parts if args.parts > 0 else total
-        processed = 0
-        for p in parts:
+        def dst_for(k):
+            return os.path.join(out_dir, f"Phần {k}.mp4" if total > 1 else "video.mp4")
+
+        # Resume by ARCHIVED-FILE existence (not the parts_done counter), so
+        # out-of-order completion from parallel rendering can't skip a part.
+        pending = [p for p in parts if not ensure(dst_for(p["part"]))]
+        already = total - len(pending)
+        if args.parts > 0:
+            pending = pending[:args.parts]          # cap parts this run
+        workers = max(1, int(os.environ.get("PARTS_CONCURRENCY", "2")))
+        banner(f"[6/6] render — {already}/{total} archived, {len(pending)} to do "
+               f"(concurrency {workers})")
+
+        def render_part(p):
             k = p["part"]
-            if k <= done:
-                continue
-            if processed >= budget:
-                log(f"[process] hit --parts budget; {done}/{total} done, resume later")
-                return
-            log(f"[6] part {k}/{total}: render")
             final = os.path.join(wd, f"final_part{k}.mp4")
+            t0 = time.time()
+            log(f"part {k}/{total}: render ▶")
             cmd = ["python3", os.path.join(SCRIPTS, "dub_and_render.py"),
                    video, p["srt"], final,
                    "--start", str(p["start"]), "--end", str(p["end"]),
@@ -173,25 +207,56 @@ def main():
             if cover:
                 cmd += ["--cover-region", cover]
             sh(cmd)
-
-            suffix = f" - Phần {k}/{total}" if total > 1 else ""
-            dst = os.path.join(out_dir, f"Phần {k}.mp4" if total > 1 else "video.mp4")
+            dst = dst_for(k)
             shutil.copy(final, dst)
-            log(f"      archived -> {dst}")
-
             if args.publish:
-                log(f"      publish part {k} via Zernio")
+                suffix = f" - Phần {k}/{total}" if total > 1 else ""
                 py("zernio_post.py", final, "--title", f"{title}{suffix}",
                    "--description", title)
+            log(f"part {k}/{total}: ✓ ({human(time.time() - t0)}) -> {dst}")
+            return k
 
-            tracker.set_parts_done(conn, vid_id, k)
-            processed += 1
+        if pending:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(render_part, p) for p in pending]
+                for fut in as_completed(futs):
+                    fut.result()        # re-raise on failure (done parts stay archived)
 
+        # Contiguous-done high-water mark (for stats / display).
+        done_count = 0
+        for p in sorted(parts, key=lambda x: x["part"]):
+            if ensure(dst_for(p["part"])):
+                done_count += 1
+            else:
+                break
+        tracker.set_parts_done(conn, vid_id, done_count)
+
+        if done_count < total:                      # hit --parts budget
+            banner(f"PARTIAL — {done_count}/{total} parts done; resume later")
+            log(f"output so far: {out_dir}")
+            return
+
+        if args.publish:
+            tracker.set_published(conn, vid_id,
+                                  yt=bool(os.environ.get("ZERNIO_YT_ACCOUNT_ID")),
+                                  tt=bool(os.environ.get("ZERNIO_TT_ACCOUNT_ID")))
         tracker.finish(conn, vid_id)
-        log(f"[process] DONE video #{vid_id} ({total} part(s)) -> {out_dir}")
+        # Refresh the upload-tracking sheet so it's current after every video.
+        try:
+            tracker.cmd_export(conn, os.path.join(OUTPUT_ROOT, "upload_tracking.csv"))
+        except Exception as e:  # noqa: BLE001
+            log(f"[warn] could not refresh upload_tracking.csv: {e}")
+        # --- summary ---------------------------------------------------------
+        banner(f"DONE video #{vid_id} in {human(time.time() - run_t0)}")
+        log(f"output: {out_dir}")
+        audits = [f for f in os.listdir(wd) if "audit" in f.lower()]
+        if audits:
+            log(f"⚠ audit files (review gaps): {', '.join(audits)}")
+        else:
+            log("no audit files — translation/voice complete with no gaps")
     except Exception as e:  # noqa: BLE001
         tracker.fail(conn, vid_id, e)
-        log(f"[process] FAILED video #{vid_id}: {e}")
+        log(f"FAILED video #{vid_id}: {e}")
         raise
 
 

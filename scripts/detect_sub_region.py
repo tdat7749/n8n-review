@@ -9,7 +9,7 @@ pipeline needs.
 
 Prints JSON: {"present": bool, "x":..,"y":..,"w":..,"h":..}  (normalized 0..1)
 
-Env: GEMINI_API_KEY (and optional GEMINI_MODEL, default gemini-2.5-flash)
+Env: GEMINI_API_KEYS / GEMINI_API_KEY (see gemini.py), optional GEMINI_MODEL.
 """
 import base64
 import json
@@ -17,34 +17,10 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.request
 
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-
-
-def post_json(url, payload, retries=5):
-    """POST JSON to Gemini with retries on transient 429/503/network errors."""
-    data = json.dumps(payload).encode()
-    last = None
-    for attempt in range(1, retries + 1):
-        try:
-            req = urllib.request.Request(
-                url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req) as r:
-                return json.loads(r.read().decode())
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")
-            if e.code in (429, 500, 503) and attempt < retries:
-                last = f"{e.code} {body[:120]}"
-                time.sleep(min(5 * attempt, 30))
-                continue
-            sys.exit(f"Gemini failed [{e.code}]: {body}")
-        except urllib.error.URLError as e:
-            last = str(e)
-            time.sleep(min(5 * attempt, 30))
-    sys.exit(f"Gemini failed after {retries} tries: {last}")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gemini  # noqa: E402
+from pipelog import log  # noqa: E402
 
 
 def probe_duration(path):
@@ -76,12 +52,10 @@ def grab_frames(video, n=6, width=960):
 
 
 def detect(video):
-    key = os.environ.get("GEMINI_API_KEY")
-    if not key:
-        sys.exit("GEMINI_API_KEY is not set")
     frames = grab_frames(video)
     if not frames:
         return {"present": False}
+    log(f"sampled {len(frames)} frame(s); asking Gemini Vision for the hardsub band")
 
     parts = []
     for p in frames:
@@ -115,11 +89,10 @@ def detect(video):
             },
         },
     }
-    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{MODEL}:generateContent?key={key}")
-    resp = post_json(url, payload)
+    resp = gemini.call(payload, tag="detect sub-region")
     obj = json.loads(resp["candidates"][0]["content"]["parts"][0]["text"])
     if not obj.get("present"):
+        log("no Chinese hardsub band detected")
         return {"present": False}
 
     def c(v):
@@ -131,6 +104,7 @@ def detect(video):
     pad = 0.02
     y2 = c(y - pad)
     h2 = min(c(h + 2 * pad + (y - y2)), 1 - y2)
+    log(f"hardsub band: y={round(y2,4)} h={round(h2,4)} (full width)")
     return {"present": True, "x": 0.0, "y": round(y2, 4),
             "w": 1.0, "h": round(h2, 4)}
 

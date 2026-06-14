@@ -13,6 +13,7 @@ Commands
         [--parts N] [--error M]
   requeue                       Reset stuck 'queued' rows back to 'discovered'.
   stats                         Print a status summary.
+  export [--out PATH]           Write an upload-tracking CSV (per-platform) for Excel.
 
 Env
   STATE_DB        default /data/work/state.db
@@ -87,7 +88,10 @@ def db() -> sqlite3.Connection:
     # Backfill columns for DBs created by an older schema (ignore if present).
     for col, ddl in (("parts_total", "INTEGER DEFAULT 0"),
                      ("parts_done", "INTEGER DEFAULT 0"),
-                     ("work_dir", "TEXT")):
+                     ("work_dir", "TEXT"),
+                     ("yt_done", "INTEGER DEFAULT 0"),    # uploaded to YouTube
+                     ("tt_done", "INTEGER DEFAULT 0"),    # uploaded to TikTok
+                     ("published_at", "TEXT")):
         try:
             conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {ddl}")
         except sqlite3.OperationalError:
@@ -265,6 +269,17 @@ def fail(conn, vid, err):
                  (str(err)[:500], now(), vid)); conn.commit()
 
 
+def set_title(conn, vid, title):
+    """Store the Vietnamese title so the export/stats show it."""
+    conn.execute("UPDATE videos SET title=? WHERE id=?", (title, vid)); conn.commit()
+
+
+def set_published(conn, vid, yt=False, tt=False):
+    """Record which platforms a finished video was uploaded to (for the export)."""
+    conn.execute("UPDATE videos SET yt_done=?, tt_done=?, published_at=? WHERE id=?",
+                 (1 if yt else 0, 1 if tt else 0, now(), vid)); conn.commit()
+
+
 # --- commands --------------------------------------------------------------
 def cmd_sync(conn):
     channels = read_channels_file()
@@ -354,6 +369,32 @@ def cmd_stats(conn):
         print(f"{r['label']:30s} {r['status']:12s} {r['n']}")
 
 
+def cmd_export(conn, path):
+    """Write an upload-tracking sheet (CSV, opens in Excel) of every video and
+    which platforms it has been uploaded to."""
+    import csv
+    rows = conn.execute(
+        "SELECT v.id, c.label AS channel, v.video_id, v.title, v.url, v.status, "
+        "v.parts_total, v.parts_done, v.yt_done, v.tt_done, v.published_at, v.processed_at "
+        "FROM videos v JOIN channels c ON c.id=v.channel_id ORDER BY v.position, v.id"
+    ).fetchall()
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    cols = ["id", "channel", "video_id", "title", "url", "status",
+            "parts_total", "parts_done", "youtube_uploaded", "tiktok_uploaded",
+            "published_at", "processed_at"]
+    # utf-8-sig so Excel renders Vietnamese titles correctly.
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for r in rows:
+            w.writerow([r["id"], r["channel"], r["video_id"], r["title"], r["url"],
+                        r["status"], r["parts_total"], r["parts_done"],
+                        "yes" if r["yt_done"] else "no",
+                        "yes" if r["tt_done"] else "no",
+                        r["published_at"] or "", r["processed_at"] or ""])
+    log(f"[export] {len(rows)} videos -> {path}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -367,6 +408,9 @@ def main():
     p_mark.add_argument("--error", default=None)
     sub.add_parser("requeue")
     sub.add_parser("stats")
+    p_exp = sub.add_parser("export")
+    p_exp.add_argument("--out", default="/data/output/upload_tracking.csv",
+                       help="CSV path (default /data/output/upload_tracking.csv)")
     args = ap.parse_args()
 
     conn = db()
@@ -383,6 +427,8 @@ def main():
         cmd_requeue(conn)
     elif args.cmd == "stats":
         cmd_stats(conn)
+    elif args.cmd == "export":
+        cmd_export(conn, args.out)
 
 
 if __name__ == "__main__":

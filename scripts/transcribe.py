@@ -10,6 +10,9 @@ import os
 import sys
 from faster_whisper import WhisperModel
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pipelog import log  # noqa: E402
+
 
 def fmt_ts(t: float) -> str:
     h = int(t // 3600)
@@ -33,27 +36,37 @@ def main() -> None:
     device = os.environ.get("WHISPER_DEVICE", "cpu").lower()
     if device == "cuda":
         compute = os.environ.get("WHISPER_COMPUTE", "float16")
+        log(f"loading Whisper '{model_size}' on CUDA ({compute}) …")
         model = WhisperModel(model_size, device="cuda", compute_type=compute)
     else:
         threads = int(os.environ.get("WHISPER_THREADS", "8"))
+        log(f"loading Whisper '{model_size}' on CPU (int8, {threads} threads) …")
         model = WhisperModel(model_size, device="cpu", compute_type="int8",
                              cpu_threads=threads)
 
-    segments, _info = model.transcribe(
+    segments, info = model.transcribe(
         audio,
         language="zh",
         vad_filter=True,                       # drop long silences -> cleaner segments
         vad_parameters={"min_silence_duration_ms": 500},
         beam_size=5,
     )
+    dur = getattr(info, "duration", 0) or 0
+    log(f"transcribing {fmt_ts(dur)} of audio …")
 
+    next_mark = 10
     with open(out_srt, "w", encoding="utf-8") as f:
-        for i, seg in enumerate(segments, start=1):
+        n = 0
+        for i, seg in enumerate(segments, start=1):     # generator: runs as we read
             text = seg.text.strip()
             if not text:
                 continue
-            f.write(f"{i}\n{fmt_ts(seg.start)} --> {fmt_ts(seg.end)}\n{text}\n\n")
-
+            n += 1
+            f.write(f"{n}\n{fmt_ts(seg.start)} --> {fmt_ts(seg.end)}\n{text}\n\n")
+            if dur and seg.end / dur * 100 >= next_mark:  # progress every ~10%
+                log(f"  … {min(99, int(seg.end / dur * 100))}%  ({n} segments)")
+                next_mark += 10
+    log(f"done: {n} segments -> {out_srt}")
     print(out_srt)
 
 
