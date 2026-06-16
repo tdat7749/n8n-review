@@ -195,7 +195,12 @@ def main():
         banner(f"[6/6] render — {already}/{total} archived, {len(pending)} to do "
                f"(concurrency {workers})")
 
+        part_title = lambda k: (f"{title} - Phần {k}/{total}" if total > 1 else title)
+
         def render_part(p):
+            """Render+archive one part, then publish + Drive-backup it. Returns a
+            result dict; DB writes happen in the main thread (sqlite isn't safe to
+            share across threads)."""
             k = p["part"]
             final = os.path.join(wd, f"final_part{k}.mp4")
             t0 = time.time()
@@ -209,18 +214,60 @@ def main():
             sh(cmd)
             dst = dst_for(k)
             shutil.copy(final, dst)
+            pt = part_title(k)
+            uploads = {}
+
+            # Publish to TikTok + YouTube via Zernio (one call → both platforms).
             if args.publish:
-                suffix = f" - Phần {k}/{total}" if total > 1 else ""
-                py("zernio_post.py", final, "--title", f"{title}{suffix}",
-                   "--description", title)
+                ok = True
+                try:
+                    py("zernio_post.py", final, "--title", pt, "--description", title)
+                except subprocess.CalledProcessError as e:
+                    ok = False
+                    log(f"part {k}: publish FAILED: {e}")
+                st = "uploaded" if ok else "failed"
+                if os.environ.get("ZERNIO_YT_ACCOUNT_ID"):
+                    uploads["youtube"] = (st, None)
+                if os.environ.get("ZERNIO_TT_ACCOUNT_ID"):
+                    uploads["tiktok"] = (st, None)
+
+            # Google Drive backup (gdrive_upload.py no-ops if GDRIVE_* unset).
+            try:
+                gout = sh_out(["python3", os.path.join(SCRIPTS, "gdrive_upload.py"),
+                               dst, "--name", f"{safe_name(pt)}.mp4"])
+                g = json.loads(gout.strip().splitlines()[-1])
+                gs = g.get("status")
+                if gs == "uploaded":
+                    uploads["gdrive"] = ("uploaded", g.get("url"))
+                elif gs == "skipped":
+                    log(f"part {k}: gdrive backup skipped (not configured)")
+                else:
+                    uploads["gdrive"] = ("failed", None)
+                    log(f"part {k}: gdrive backup FAILED: {g.get('error')}")
+            except Exception as e:  # noqa: BLE001
+                uploads["gdrive"] = ("failed", None)
+                log(f"part {k}: gdrive backup error: {e}")
+
             log(f"part {k}/{total}: ✓ ({human(time.time() - t0)}) -> {dst}")
-            return k
+            return {"part": k, "file": dst, "title": pt, "uploads": uploads}
+
+        def record(res):
+            """Main-thread DB write of one part's tracking + upload statuses."""
+            tracker.record_part(conn, vid_id, res["part"], total, res["title"], res["file"])
+            for platform, (status, url) in res["uploads"].items():
+                tracker.record_upload(conn, vid_id, res["part"], platform, status, url)
+
+        # Make sure already-archived parts (from a resumed run) appear in tracking.
+        for p in parts:
+            if ensure(dst_for(p["part"])) and p not in pending:
+                tracker.record_part(conn, vid_id, p["part"], total, part_title(p["part"]),
+                                    dst_for(p["part"]))
 
         if pending:
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = [ex.submit(render_part, p) for p in pending]
                 for fut in as_completed(futs):
-                    fut.result()        # re-raise on failure (done parts stay archived)
+                    record(fut.result())  # re-raise on failure (done parts stay archived)
 
         # Contiguous-done high-water mark (for stats / display).
         done_count = 0
@@ -241,11 +288,28 @@ def main():
                                   yt=bool(os.environ.get("ZERNIO_YT_ACCOUNT_ID")),
                                   tt=bool(os.environ.get("ZERNIO_TT_ACCOUNT_ID")))
         tracker.finish(conn, vid_id)
-        # Refresh the upload-tracking sheet so it's current after every video.
+
+        # Free disk: the source + intermediates are no longer needed once the
+        # video is fully done (parts are archived to ./output and backed up).
+        # Resume relies on these files, so only delete AFTER finish.
+        if os.environ.get("CLEANUP_AFTER_DONE", "1") == "1":
+            removed = 0
+            for fn in os.listdir(wd):
+                if fn in ("video.mp4", "audio.wav") or \
+                        (fn.startswith("final_part") and fn.endswith(".mp4")):
+                    try:
+                        os.remove(os.path.join(wd, fn)); removed += 1
+                    except OSError:
+                        pass
+            log(f"cleanup: removed {removed} heavy file(s) from work dir "
+                "(kept srt/json/audits)")
+
+        # Refresh the upload-tracking sheets so they're current after every video.
         try:
             tracker.cmd_export(conn, os.path.join(OUTPUT_ROOT, "upload_tracking.csv"))
+            tracker.cmd_export_parts(conn, os.path.join(OUTPUT_ROOT, "upload_tracking_parts.csv"))
         except Exception as e:  # noqa: BLE001
-            log(f"[warn] could not refresh upload_tracking.csv: {e}")
+            log(f"[warn] could not refresh upload-tracking sheets: {e}")
         # --- summary ---------------------------------------------------------
         banner(f"DONE video #{vid_id} in {human(time.time() - run_t0)}")
         log(f"output: {out_dir}")

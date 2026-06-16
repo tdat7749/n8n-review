@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZH→VI Pipeline</title>
+  <script src="https://unpkg.com/htmx.org@1.9.12"></script>
+  <style>
+    :root { color-scheme: dark; }
+    body { font-family: system-ui, sans-serif; margin: 0; background:#0f1115; color:#e6e6e6; }
+    header { padding:14px 20px; background:#171a21; border-bottom:1px solid #2a2f3a;
+             display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+    h1 { font-size:18px; margin:0; }
+    main { padding:16px 20px; }
+    form.inline { display:inline-flex; gap:6px; align-items:center; }
+    input[type=text] { background:#0f1115; border:1px solid #2a2f3a; color:#e6e6e6;
+                       padding:6px 8px; border-radius:6px; font-size:13px; }
+    button { background:#2d6cdf; color:#fff; border:0; padding:6px 12px; border-radius:6px;
+             font-size:13px; cursor:pointer; }
+    button.ghost { background:#2a2f3a; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:7px 8px; border-bottom:1px solid #20242e; vertical-align:top; }
+    th { color:#9aa4b2; font-weight:600; }
+    .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:11px;
+            background:#2a2f3a; color:#cbd3df; }
+    .pill.done,.pill.uploaded { background:#11371f; color:#5fd38a; }
+    .pill.failed { background:#3a1418; color:#ff7b86; }
+    .pill.in_progress,.pill.run { background:#0f2b46; color:#6cb6ff; }
+    .pill.queued,.pill.pending { background:#3a2f12; color:#e2c067; }
+    .pill.discovered,.pill.idle,.pill.skipped { background:#2a2f3a; color:#9aa4b2; }
+    small { color:#7a8494; }
+    .parts { margin:6px 0 10px; background:#12151c; }
+    pre#log { background:#0b0d11; border:1px solid #20242e; border-radius:8px; padding:12px;
+              max-height:340px; overflow:auto; font-size:12px; white-space:pre-wrap; }
+    .muted { color:#7a8494; font-size:12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>🎬 ZH→VI Pipeline</h1>
+    <form class="inline" method="post" action="/add-video">
+      <input type="text" name="url" placeholder="video URL…" size="34" required>
+      <button>+ Add video</button>
+    </form>
+    <form class="inline" method="post" action="/add-channel">
+      <input type="text" name="url" placeholder="channel URL…" size="26" required>
+      <input type="text" name="label" placeholder="label" size="12">
+      <button class="ghost">+ Add channel</button>
+    </form>
+    <form class="inline" method="post" action="/run">
+      <button>▶ Run now</button>
+    </form>
+    <form class="inline" method="post" action="/requeue">
+      <button class="ghost">↻ Requeue stuck</button>
+    </form>
+  </header>
+
+  <main>
+    <div id="queue" hx-get="/queue" hx-trigger="load, every 4s">
+      {% include "_queue.html" %}
+    </div>
+
+    <h3 style="margin:18px 0 6px">Run log</h3>
+    <pre id="log" hx-get="/log" hx-trigger="load, every 3s">loading…</pre>
+    <p class="muted">One run at a time (MVP). Logs are per run under
+       <code>/data/state/ui-logs</code>.</p>
+  </main>
+</body>
+</html>

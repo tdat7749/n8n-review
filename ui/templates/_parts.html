@@ -1,0 +1,32 @@
+{% if parts %}
+<table class="parts">
+  <thead>
+    <tr><th>Part</th><th>YouTube</th><th>TikTok</th><th>Google Drive</th><th>File</th></tr>
+  </thead>
+  <tbody>
+    {% for p in parts %}
+    <tr>
+      <td>{{ p.part }}/{{ p.total_parts or "?" }}</td>
+      <td>
+        <span class="pill {{ p.yt_status or 'pending' }}">{{ p.yt_status or "—" }}</span>
+        {% if p.yt_at %}<br><small>{{ p.yt_at[:19] }}</small>{% endif %}
+        {% if p.yt_url %}<br><a href="{{ p.yt_url }}" target="_blank">link</a>{% endif %}
+      </td>
+      <td>
+        <span class="pill {{ p.tt_status or 'pending' }}">{{ p.tt_status or "—" }}</span>
+        {% if p.tt_at %}<br><small>{{ p.tt_at[:19] }}</small>{% endif %}
+        {% if p.tt_url %}<br><a href="{{ p.tt_url }}" target="_blank">link</a>{% endif %}
+      </td>
+      <td>
+        <span class="pill {{ p.gdrive_status or 'pending' }}">{{ p.gdrive_status or "—" }}</span>
+        {% if p.gdrive_at %}<br><small>{{ p.gdrive_at[:19] }}</small>{% endif %}
+        {% if p.gdrive_url %}<br><a href="{{ p.gdrive_url }}" target="_blank">link</a>{% endif %}
+      </td>
+      <td><small>{{ p.file }}</small></td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted" style="padding:6px 8px">No parts rendered yet.</p>
+{% endif %}

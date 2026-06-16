@@ -63,6 +63,10 @@ RUN curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x8
     && rm /tmp/deno.zip \
     && /usr/local/bin/deno --version
 
+# --- dashboard UI deps (separate late layer keeps the big npm layer cached) -
+RUN pip3 install --no-cache-dir --break-system-packages \
+        fastapi "uvicorn[standard]" jinja2 python-multipart
+
 # --- Work dirs + scripts ---------------------------------------------------
 # /data/work   : per-job scratch (downloads, renders)  -> volume
 # /data/models : whisper weights cache                 -> volume

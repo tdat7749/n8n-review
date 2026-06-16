@@ -94,6 +94,16 @@ services:
       - ZERNIO_YT_ACCOUNT_ID=${ZERNIO_YT_ACCOUNT_ID}
       - ZERNIO_TT_ACCOUNT_ID=${ZERNIO_TT_ACCOUNT_ID}
       - ZERNIO_TIKTOK_PRIVACY=${ZERNIO_TIKTOK_PRIVACY:-PUBLIC_TO_EVERYONE}
+      # Google Drive BACKUP (optional). If these are unset, gdrive_upload.py is a
+      # no-op and only the local ./output copy is kept. Uses an OAuth refresh
+      # token (works with a normal Gmail; service accounts have no Drive quota).
+      - GDRIVE_CLIENT_ID=${GDRIVE_CLIENT_ID:-}
+      - GDRIVE_CLIENT_SECRET=${GDRIVE_CLIENT_SECRET:-}
+      - GDRIVE_REFRESH_TOKEN=${GDRIVE_REFRESH_TOKEN:-}
+      - GDRIVE_FOLDER_ID=${GDRIVE_FOLDER_ID:-}
+      # Delete the source video + intermediates from the work dir once a video is
+      # fully done (parts archived + backed up) to save disk. 1 = on, 0 = keep.
+      - CLEANUP_AFTER_DONE=${CLEANUP_AFTER_DONE:-1}
     volumes:
       - n8n_data:/home/node/.n8n      # n8n DB, credentials, workflows
       # Per-video downloads + intermediates (video, audio, zh.srt, vi.srt, parts,
@@ -106,6 +116,38 @@ services:
       - ./scripts:/data/scripts       # live-editable helper scripts
       - ./fonts:/usr/share/fonts/custom:ro  # subtitle fonts (drop your .ttf here)
       - ./cookies:/data/cookies:ro    # optional: douyin.txt / bilibili.txt cookies
+
+  # --- Dashboard UI (FastAPI + HTMX) ---------------------------------------
+  # Reuses the SAME image (so it can run process.py itself) and shares the same
+  # volumes so it reads the same state.db / output. n8n is left untouched; you
+  # can run either as the trigger (don't run both schedulers at once).
+  # Open http://localhost:8080 . Needs .env (env_file) for the pipeline keys.
+  ui:
+    build: .
+    image: n8n-video-pipeline:latest
+    container_name: n8n-video-ui
+    restart: unless-stopped
+    command: uvicorn app:app --host 0.0.0.0 --port 8080 --app-dir /app/ui
+    env_file: .env
+    environment:
+      - STATE_DB=/data/state/state.db
+      - GEMINI_USAGE_DB=/data/state/gemini_usage.json
+      - CHANNELS_FILE=/data/scripts/channels.txt
+      - VIDEOS_FILE=/data/scripts/videos.txt
+      - COOKIE_DIR=/data/cookies
+      - SCRIPTS_DIR=/data/scripts
+      - UI_LOG_DIR=/data/state/ui-logs
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./output/work:/data/work
+      - ./output:/data/output
+      - state_data:/data/state
+      - model_data:/data/models
+      - ./scripts:/data/scripts
+      - ./ui:/app/ui
+      - ./fonts:/usr/share/fonts/custom:ro
+      - ./cookies:/data/cookies:ro
 
 volumes:
   n8n_data:

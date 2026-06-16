@@ -83,6 +83,23 @@ def db() -> sqlite3.Connection:
             UNIQUE(channel_id, video_id)
         );
         CREATE INDEX IF NOT EXISTS idx_videos_status ON videos(status, position, id);
+
+        -- Per-PART upload tracking: one row per (video, part), with a status +
+        -- timestamp + url per destination platform (youtube / tiktok / gdrive).
+        CREATE TABLE IF NOT EXISTS parts (
+            id          INTEGER PRIMARY KEY,
+            video_id    INTEGER NOT NULL,     -- FK videos.id
+            part        INTEGER NOT NULL,
+            total_parts INTEGER,
+            title       TEXT,
+            file        TEXT,
+            rendered_at TEXT,
+            yt_status     TEXT DEFAULT 'pending', yt_at     TEXT, yt_url     TEXT,
+            tt_status     TEXT DEFAULT 'pending', tt_at     TEXT, tt_url     TEXT,
+            gdrive_status TEXT DEFAULT 'pending', gdrive_at TEXT, gdrive_url TEXT,
+            UNIQUE(video_id, part)
+        );
+        CREATE INDEX IF NOT EXISTS idx_parts_video ON parts(video_id, part);
         """
     )
     # Backfill columns for DBs created by an older schema (ignore if present).
@@ -233,6 +250,53 @@ def add_url(conn, url):
                              (ch_id, vid)).fetchone())
 
 
+def enqueue_url(conn, url):
+    """Add a link to the queue as 'discovered' (NOT in_progress) — used by the UI
+    'add video' action. Returns (video_db_id, was_new)."""
+    conn.execute("INSERT INTO channels(url,label,reverse) VALUES('__file__','(file list)',0) "
+                 "ON CONFLICT(url) DO NOTHING")
+    ch_id = conn.execute("SELECT id FROM channels WHERE url='__file__'").fetchone()["id"]
+    vid = video_id_from_url(url)
+    row = conn.execute("SELECT id FROM videos WHERE channel_id=? AND video_id=?",
+                       (ch_id, vid)).fetchone()
+    if row:
+        return row["id"], False
+    pos = conn.execute("SELECT COALESCE(MAX(position),0) m FROM videos WHERE channel_id=?",
+                       (ch_id,)).fetchone()["m"] + 1
+    conn.execute("INSERT INTO videos(channel_id,video_id,url,position,status,discovered_at) "
+                 "VALUES(?,?,?,?,'discovered',?)", (ch_id, vid, url, pos, now()))
+    conn.commit()
+    return conn.execute("SELECT id FROM videos WHERE channel_id=? AND video_id=?",
+                        (ch_id, vid)).fetchone()["id"], True
+
+
+def list_queue(conn, limit=500):
+    """Rows for the dashboard queue table (newest activity first-ish)."""
+    rows = conn.execute(
+        "SELECT v.id, c.label AS channel, v.video_id, v.url, v.title, v.status, "
+        "v.parts_total, v.parts_done, v.error, v.processed_at "
+        "FROM videos v JOIN channels c ON c.id=v.channel_id "
+        "ORDER BY CASE v.status WHEN 'in_progress' THEN 0 WHEN 'discovered' THEN 1 "
+        "WHEN 'queued' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END, v.position, v.id LIMIT ?",
+        (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_parts(conn, video_id):
+    """Per-part upload status rows for one video (for the expand view)."""
+    rows = conn.execute(
+        "SELECT part, total_parts, title, file, rendered_at, "
+        "yt_status, yt_at, yt_url, tt_status, tt_at, tt_url, "
+        "gdrive_status, gdrive_at, gdrive_url FROM parts "
+        "WHERE video_id=? ORDER BY part", (video_id,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def status_counts(conn):
+    rows = conn.execute("SELECT status, COUNT(*) n FROM videos GROUP BY status").fetchall()
+    return {r["status"]: r["n"] for r in rows}
+
+
 def claim_next(conn):
     """Return the next video to work on (resume an in_progress one first, else
     the next discovered), marking it in_progress. None if nothing pending."""
@@ -278,6 +342,33 @@ def set_published(conn, vid, yt=False, tt=False):
     """Record which platforms a finished video was uploaded to (for the export)."""
     conn.execute("UPDATE videos SET yt_done=?, tt_done=?, published_at=? WHERE id=?",
                  (1 if yt else 0, 1 if tt else 0, now(), vid)); conn.commit()
+
+
+# --- per-part upload tracking ----------------------------------------------
+_PLATFORM_COLS = {"youtube": "yt", "tiktok": "tt", "gdrive": "gdrive"}
+
+
+def record_part(conn, video_id, part, total, title, file):
+    """Upsert a part row (created when the part is rendered/archived)."""
+    conn.execute(
+        "INSERT INTO parts(video_id,part,total_parts,title,file,rendered_at) "
+        "VALUES(?,?,?,?,?,?) ON CONFLICT(video_id,part) DO UPDATE SET "
+        "total_parts=excluded.total_parts, title=excluded.title, "
+        "file=excluded.file, rendered_at=excluded.rendered_at",
+        (video_id, part, total, title, file, now()))
+    conn.commit()
+
+
+def record_upload(conn, video_id, part, platform, status, url=None):
+    """Set a part's per-platform upload status/time/url.
+    platform: 'youtube' | 'tiktok' | 'gdrive'; status: uploaded|failed|skipped."""
+    p = _PLATFORM_COLS.get(platform)
+    if not p:
+        return
+    conn.execute(
+        f"UPDATE parts SET {p}_status=?, {p}_at=?, {p}_url=? WHERE video_id=? AND part=?",
+        (status, now(), url, video_id, part))
+    conn.commit()
 
 
 # --- commands --------------------------------------------------------------
@@ -395,6 +486,36 @@ def cmd_export(conn, path):
     log(f"[export] {len(rows)} videos -> {path}")
 
 
+def cmd_export_parts(conn, path):
+    """Per-PART upload-tracking sheet: one row per part with each platform's
+    status + timestamp + url (YouTube / TikTok / Google Drive)."""
+    import csv
+    rows = conn.execute(
+        "SELECT c.label AS channel, v.video_id, v.title AS video_title, "
+        "p.part, p.total_parts, p.file, p.rendered_at, "
+        "p.yt_status, p.yt_at, p.yt_url, p.tt_status, p.tt_at, p.tt_url, "
+        "p.gdrive_status, p.gdrive_at, p.gdrive_url "
+        "FROM parts p JOIN videos v ON v.id=p.video_id "
+        "JOIN channels c ON c.id=v.channel_id "
+        "ORDER BY v.position, v.id, p.part"
+    ).fetchall()
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    cols = ["channel", "video_id", "video_title", "part", "total_parts", "file",
+            "rendered_at", "youtube_status", "youtube_at", "youtube_url",
+            "tiktok_status", "tiktok_at", "tiktok_url",
+            "gdrive_status", "gdrive_at", "gdrive_url"]
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        keys = ("channel", "video_id", "video_title", "part", "total_parts", "file",
+                "rendered_at", "yt_status", "yt_at", "yt_url",
+                "tt_status", "tt_at", "tt_url",
+                "gdrive_status", "gdrive_at", "gdrive_url")
+        for r in rows:
+            w.writerow([r[k] if r[k] is not None else "" for k in keys])
+    log(f"[export-parts] {len(rows)} parts -> {path}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -411,6 +532,9 @@ def main():
     p_exp = sub.add_parser("export")
     p_exp.add_argument("--out", default="/data/output/upload_tracking.csv",
                        help="CSV path (default /data/output/upload_tracking.csv)")
+    p_expp = sub.add_parser("export-parts")
+    p_expp.add_argument("--out", default="/data/output/upload_tracking_parts.csv",
+                        help="per-part CSV (default /data/output/upload_tracking_parts.csv)")
     args = ap.parse_args()
 
     conn = db()
@@ -429,6 +553,8 @@ def main():
         cmd_stats(conn)
     elif args.cmd == "export":
         cmd_export(conn, args.out)
+    elif args.cmd == "export-parts":
+        cmd_export_parts(conn, args.out)
 
 
 if __name__ == "__main__":

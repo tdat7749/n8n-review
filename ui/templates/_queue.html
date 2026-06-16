@@ -1,0 +1,47 @@
+<div style="margin-bottom:10px; display:flex; gap:8px; align-items:center; flex-wrap:wrap">
+  {% for k, v in counts.items() %}
+    <span class="pill {{ k }}">{{ k }}: {{ v }}</span>
+  {% endfor %}
+  {% if running %}
+    <span class="pill run">● running: {{ run.label }}</span>
+  {% else %}
+    <span class="pill idle">○ idle</span>
+  {% endif %}
+</div>
+
+<table>
+  <thead>
+    <tr>
+      <th>#</th><th>Channel</th><th>Title</th><th>Status</th>
+      <th>Parts</th><th>Processed</th><th></th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for v in queue %}
+    <tr>
+      <td>{{ v.id }}</td>
+      <td>{{ v.channel }}</td>
+      <td>
+        {{ v.title or v.video_id }}
+        {% if v.error %}<br><small title="{{ v.error }}">⚠ {{ v.error[:80] }}</small>{% endif %}
+      </td>
+      <td><span class="pill {{ v.status }}">{{ v.status }}</span></td>
+      <td>{{ v.parts_done or 0 }}/{{ v.parts_total or 0 }}</td>
+      <td><small>{{ (v.processed_at or "")[:19] }}</small></td>
+      <td style="white-space:nowrap">
+        <button class="ghost" hx-get="/parts/{{ v.id }}"
+                hx-target="#parts-{{ v.id }}" hx-swap="innerHTML">parts</button>
+        {% if v.status in ['failed', 'done'] %}
+        <form class="inline" method="post" action="/retry/{{ v.id }}">
+          <button class="ghost">retry</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+    <tr><td colspan="7" style="padding:0"><div id="parts-{{ v.id }}"></div></td></tr>
+    {% endfor %}
+    {% if not queue %}
+    <tr><td colspan="7" class="muted">Queue is empty — add a video or channel above.</td></tr>
+    {% endif %}
+  </tbody>
+</table>
